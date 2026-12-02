@@ -41,6 +41,7 @@ function kovalenko_admin_change_audit_install(): void
         activity text NOT NULL,
         details longtext NULL,
         ip_address varchar(45) NOT NULL,
+        proxy_ip varchar(45) NOT NULL DEFAULT '',
         session_hash varchar(16) NOT NULL DEFAULT '',
         device_id varchar(32) NOT NULL DEFAULT '',
         user_agent varchar(255) NOT NULL DEFAULT '',
@@ -50,7 +51,8 @@ function kovalenko_admin_change_audit_install(): void
         KEY created_at (created_at),
         KEY event (event),
         KEY object (object_type,object_id),
-        KEY device_id (device_id)
+        KEY device_id (device_id),
+        KEY session_hash (session_hash)
     ) {$charset_collate};";
 
     require_once ABSPATH . 'wp-admin/includes/upgrade.php';
@@ -59,12 +61,41 @@ function kovalenko_admin_change_audit_install(): void
     Kovalenko_Admin_Change_Audit_Devices::install_table();
 }
 
+/**
+ * The visitor's IP address. Behind Cloudflare or a trusted proxy this is the real client address taken from
+ * CF-Connecting-IP / X-Forwarded-For (see Kovalenko_Admin_Change_Audit_Proxy); otherwise REMOTE_ADDR.
+ */
 function kovalenko_admin_change_audit_client_ip(): string
 {
-    $ip_address = isset($_SERVER['REMOTE_ADDR']) ? sanitize_text_field(wp_unslash((string) $_SERVER['REMOTE_ADDR'])) : '';
+    $ip_address = Kovalenko_Admin_Change_Audit_Proxy::resolve()['ip'];
     $ip_address = (string) apply_filters('kovalenko_admin_change_audit_ip_address', $ip_address);
 
     return filter_var($ip_address, FILTER_VALIDATE_IP) !== false ? $ip_address : '';
+}
+
+/**
+ * Address of the proxy the request came through (for example a Cloudflare server), or an empty string.
+ */
+function kovalenko_admin_change_audit_proxy_ip(): string
+{
+    $proxy = Kovalenko_Admin_Change_Audit_Proxy::resolve()['proxy'];
+
+    return $proxy !== '' && $proxy !== kovalenko_admin_change_audit_client_ip() ? $proxy : '';
+}
+
+/**
+ * Prepares a field value for the log. Long values are kept (up to the diff input limit) so the stored
+ * diff can show what changed; short values are cut to the normal stored size later.
+ */
+function kovalenko_admin_change_audit_capture_value(string $value): string
+{
+    if (strlen($value) <= KOVALENKO_ADMIN_CHANGE_AUDIT_MAX_VALUE_BYTES) {
+        return $value;
+    }
+
+    return function_exists('mb_strcut')
+        ? mb_strcut($value, 0, Kovalenko_Admin_Change_Audit_Diff::MAX_INPUT_BYTES, 'UTF-8')
+        : substr($value, 0, Kovalenko_Admin_Change_Audit_Diff::MAX_INPUT_BYTES);
 }
 
 /**
@@ -112,6 +143,12 @@ function kovalenko_admin_change_audit_record_event(string $event, array $args = 
     $device_id = (string) ($args['device_id'] ?? Kovalenko_Admin_Change_Audit_Devices::current_id($user_id > 0));
     $is_browser = $device_id !== '';
 
+    $user_agent = $is_browser || $user_id === 0 ? Kovalenko_Admin_Change_Audit_Devices::user_agent() : '';
+    if ($user_agent === '' && defined('WP_CLI') && WP_CLI) {
+        // Lets the log tell WP-CLI apart from cron and visitors.
+        $user_agent = 'WP-CLI' . (defined('WP_CLI_VERSION') ? ' ' . (string) WP_CLI_VERSION : '');
+    }
+
     // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- Writing to the plugin's own log table.
     $wpdb->insert(
         kovalenko_admin_change_audit_table(),
@@ -125,12 +162,13 @@ function kovalenko_admin_change_audit_record_event(string $event, array $args = 
             'activity' => Kovalenko_Admin_Change_Audit_Events::summary($event, $object_label, (string) ($args['summary_second'] ?? '')),
             'details' => $details,
             'ip_address' => $ip_address,
+            'proxy_ip' => kovalenko_admin_change_audit_proxy_ip(),
             'session_hash' => $is_browser ? Kovalenko_Admin_Change_Audit_Devices::session_hash() : '',
             'device_id' => $device_id,
-            'user_agent' => $is_browser || $user_id === 0 ? Kovalenko_Admin_Change_Audit_Devices::user_agent() : '',
+            'user_agent' => substr($user_agent, 0, 255),
             'created_at' => current_time('mysql', true),
         ],
-        ['%d', '%s', '%s', '%s', '%d', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s']
+        ['%d', '%s', '%s', '%s', '%d', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s']
     );
 
     // Keep the device registry current; this also logs "New device" the first time a user is seen on it.
@@ -144,7 +182,26 @@ function kovalenko_admin_change_audit_record_event(string $event, array $args = 
  */
 function kovalenko_admin_change_audit_encode_details($details): string
 {
-    $normalized = kovalenko_admin_change_audit_normalize_details(is_array($details) ? $details : []);
+    $prepared = [];
+    foreach (is_array($details) ? $details : [] as $detail) {
+        if (! is_array($detail)) {
+            continue;
+        }
+        $before = (string) ($detail['before'] ?? '');
+        $after = (string) ($detail['after'] ?? '');
+
+        // Long or multi-line values: store only a compact diff of what changed, not both full texts.
+        if (! isset($detail['diff']) && Kovalenko_Admin_Change_Audit_Diff::is_long($before, $after)) {
+            $diff = Kovalenko_Admin_Change_Audit_Diff::unified($before, $after);
+            if ($diff === '') {
+                continue;
+            }
+            $detail = ['label' => (string) ($detail['label'] ?? ''), 'before' => '', 'after' => '', 'diff' => $diff];
+        }
+        $prepared[] = $detail;
+    }
+
+    $normalized = kovalenko_admin_change_audit_normalize_details($prepared);
     if ($normalized === []) {
         return '';
     }
@@ -155,7 +212,9 @@ function kovalenko_admin_change_audit_encode_details($details): string
 }
 
 /**
- * @return list<array{label: string, before: string, after: string}>
+ * Decoded details. An entry with a "diff" key (3.1+) holds a compact unified diff instead of full texts.
+ *
+ * @return list<array{label: string, before: string, after: string, diff?: string}>
  */
 function kovalenko_admin_change_audit_decode_details(?string $json): array
 {
@@ -187,11 +246,18 @@ function kovalenko_admin_change_audit_normalize_details(array $details): array
             continue;
         }
 
-        $normalized[] = [
+        $entry = [
             'label' => kovalenko_admin_change_audit_truncate($label, 200),
             'before' => kovalenko_admin_change_audit_truncate((string) ($detail['before'] ?? '')),
             'after' => kovalenko_admin_change_audit_truncate((string) ($detail['after'] ?? '')),
         ];
+        $diff = isset($detail['diff']) && is_string($detail['diff']) ? $detail['diff'] : '';
+        if (Kovalenko_Admin_Change_Audit_Diff::is_diff($diff)) {
+            $entry['before'] = '';
+            $entry['after'] = '';
+            $entry['diff'] = substr($diff, 0, Kovalenko_Admin_Change_Audit_Diff::MAX_DIFF_BYTES + 1024);
+        }
+        $normalized[] = $entry;
     }
 
     return $normalized;
@@ -202,7 +268,7 @@ function kovalenko_admin_change_audit_normalize_details(array $details): array
  *
  * @param array<string, mixed> $source
  *
- * @return array{group: string, event: string, user_id: int, device: string, object_type: string, object_id: int, start_date: string, end_date: string, search: string, orderby: string, order: string, paged: int, per_page: int}
+ * @return array{group: string, event: string, user_id: int, device: string, person: string, object_type: string, object_id: int, start_date: string, end_date: string, search: string, orderby: string, order: string, paged: int, per_page: int}
  */
 function kovalenko_admin_change_audit_normalize_filters(array $source): array
 {
@@ -230,6 +296,7 @@ function kovalenko_admin_change_audit_normalize_filters(array $source): array
         'event' => $event,
         'user_id' => isset($source['user']) && $source['user'] !== '' ? absint($source['user']) : -1,
         'device' => Kovalenko_Admin_Change_Audit_Devices::is_valid_id(sanitize_key((string) ($source['device'] ?? ''))) ? sanitize_key((string) $source['device']) : '',
+        'person' => substr(sanitize_text_field((string) ($source['person'] ?? '')), 0, 100),
         'object_type' => sanitize_key((string) ($source['object_type'] ?? '')),
         'object_id' => absint($source['object_id'] ?? 0),
         'start_date' => $date((string) ($source['start_date'] ?? '')),
@@ -268,6 +335,13 @@ function kovalenko_admin_change_audit_where_sql(array $filters): string
         $clauses[] = $wpdb->prepare('device_id = %s', $filters['device']);
     }
 
+    if (($filters['person'] ?? '') !== '') {
+        $person_devices = Kovalenko_Admin_Change_Audit_Devices::ids_for_person((string) $filters['person']);
+        $clauses[] = $person_devices === []
+            ? '1=0'
+            : $wpdb->prepare('device_id IN (' . implode(',', array_fill(0, count($person_devices), '%s')) . ')', ...$person_devices);
+    }
+
     if (($filters['object_type'] ?? '') !== '') {
         $clauses[] = $wpdb->prepare('object_type = %s AND object_id = %d', $filters['object_type'], $filters['object_id'] ?? 0);
     }
@@ -284,7 +358,7 @@ function kovalenko_admin_change_audit_where_sql(array $filters): string
 
     if (($filters['search'] ?? '') !== '') {
         $like = '%' . $wpdb->esc_like((string) $filters['search']) . '%';
-        $clauses[] = $wpdb->prepare('(activity LIKE %s OR object_label LIKE %s OR user_login LIKE %s OR ip_address LIKE %s OR user_agent LIKE %s)', $like, $like, $like, $like, $like);
+        $clauses[] = $wpdb->prepare('(activity LIKE %s OR object_label LIKE %s OR user_login LIKE %s OR ip_address LIKE %s OR proxy_ip LIKE %s OR user_agent LIKE %s)', $like, $like, $like, $like, $like, $like);
     }
 
     return implode(' AND ', $clauses);
@@ -322,6 +396,187 @@ function kovalenko_admin_change_audit_query_logs(array $filters, bool $with_tota
         'items' => is_array($items) ? $items : [],
         'total' => $total,
     ];
+}
+
+/**
+ * WHERE clause for the log screen: the normal filters plus display rules that do not apply to the CSV export.
+ * "New device" shows only once per device (the first one), and device events can be hidden entirely.
+ * Column references are qualified with the kac_log alias so the correlated subquery stays unambiguous.
+ *
+ * @param array<string, mixed> $filters
+ */
+function kovalenko_admin_change_audit_list_where_sql(array $filters): string
+{
+    global $wpdb;
+
+    $clauses = [kovalenko_admin_change_audit_where_sql($filters)];
+    if (! empty($filters['hide_device_events'])) {
+        $clauses[] = "kac_log.event NOT IN ('device_new', 'device_matched')";
+    } else {
+        $clauses[] = $wpdb->prepare(
+            "NOT (kac_log.event = 'device_new' AND kac_log.device_id <> '' AND EXISTS (SELECT 1 FROM %i AS kac_first WHERE kac_first.event = 'device_new' AND kac_first.device_id = kac_log.device_id AND kac_first.id < kac_log.id))",
+            kovalenko_admin_change_audit_table()
+        );
+    }
+
+    return implode(' AND ', $clauses);
+}
+
+/**
+ * Log entries for the flat list view (paginated by entry).
+ *
+ * @param array<string, mixed> $filters
+ *
+ * @return array{items: list<object>, total: int}
+ */
+function kovalenko_admin_change_audit_query_list(array $filters): array
+{
+    global $wpdb;
+
+    $table = kovalenko_admin_change_audit_table();
+    $where = kovalenko_admin_change_audit_list_where_sql($filters);
+    $direction = ($filters['order'] ?? 'desc') === 'asc' ? 'ASC' : 'DESC';
+    $order_sql = ($filters['orderby'] ?? 'date') === 'user'
+        ? "kac_log.user_login {$direction}, kac_log.id {$direction}"
+        : "kac_log.created_at {$direction}, kac_log.id {$direction}";
+    $per_page = (int) ($filters['per_page'] ?? 20);
+    $offset = (max(1, (int) ($filters['paged'] ?? 1)) - 1) * $per_page;
+
+    // $where is assembled only from $wpdb->prepare() fragments and fixed SQL; $order_sql is a fixed whitelist.
+    // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
+    $items = $wpdb->get_results($wpdb->prepare("SELECT kac_log.* FROM %i AS kac_log WHERE {$where} ORDER BY {$order_sql} LIMIT %d OFFSET %d", $table, $per_page, $offset));
+    // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter
+    $total = (int) $wpdb->get_var($wpdb->prepare("SELECT COUNT(*) FROM %i AS kac_log WHERE {$where}", $table));
+
+    return [
+        'items' => is_array($items) ? $items : [],
+        'total' => $total,
+    ];
+}
+
+/**
+ * Log entries grouped by login session, paginated by session. Entries without a session (WP-CLI, cron,
+ * visitors) form a group of their own. Filters and search apply to the entries inside the groups.
+ *
+ * @param array<string, mixed> $filters
+ *
+ * @return array{groups: list<array{key: string, started: string, ended: string, items: list<object>}>, total: int}
+ */
+function kovalenko_admin_change_audit_query_sessions(array $filters): array
+{
+    global $wpdb;
+
+    $table = kovalenko_admin_change_audit_table();
+    $where = kovalenko_admin_change_audit_list_where_sql($filters);
+    $direction = ($filters['order'] ?? 'desc') === 'asc' ? 'ASC' : 'DESC';
+    $per_page = (int) ($filters['per_page'] ?? 20);
+    $offset = (max(1, (int) ($filters['paged'] ?? 1)) - 1) * $per_page;
+    $solo = "CASE WHEN kac_log.session_hash = '' THEN kac_log.id ELSE 0 END";
+
+    // phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter -- $where is built from prepare() fragments; $solo and $direction are fixed SQL.
+    $groups = $wpdb->get_results($wpdb->prepare(
+        "SELECT kac_log.session_hash AS session_hash, {$solo} AS solo_id, MIN(kac_log.created_at) AS started, MAX(kac_log.created_at) AS ended, MAX(kac_log.id) AS last_id
+        FROM %i AS kac_log WHERE {$where}
+        GROUP BY kac_log.session_hash, {$solo}
+        ORDER BY ended {$direction}, last_id {$direction} LIMIT %d OFFSET %d",
+        $table,
+        $per_page,
+        $offset
+    ));
+    $total = (int) $wpdb->get_var($wpdb->prepare(
+        "SELECT COUNT(*) FROM (SELECT 1 AS one FROM %i AS kac_log WHERE {$where} GROUP BY kac_log.session_hash, {$solo}) AS kac_groups",
+        $table
+    ));
+
+    $sessions = [];
+    $solos = [];
+    $result = [];
+    foreach (is_array($groups) ? $groups : [] as $group) {
+        $key = (string) $group->session_hash !== '' ? 's:' . (string) $group->session_hash : 'e:' . (int) $group->solo_id;
+        $result[$key] = ['key' => $key, 'started' => (string) $group->started, 'ended' => (string) $group->ended, 'items' => []];
+        if ((string) $group->session_hash !== '') {
+            $sessions[] = (string) $group->session_hash;
+        } else {
+            $solos[] = (int) $group->solo_id;
+        }
+    }
+
+    if ($result !== []) {
+        $in = [];
+        $args = [$table];
+        if ($sessions !== []) {
+            $in[] = 'kac_log.session_hash IN (' . implode(',', array_fill(0, count($sessions), '%s')) . ')';
+            $args = array_merge($args, $sessions);
+        }
+        if ($solos !== []) {
+            $in[] = 'kac_log.id IN (' . implode(',', array_fill(0, count($solos), '%d')) . ')';
+            $args = array_merge($args, $solos);
+        }
+        $in_sql = implode(' OR ', $in);
+        // phpcs:ignore WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- Placeholders are generated above.
+        $rows = $wpdb->get_results($wpdb->prepare(
+            "SELECT kac_log.* FROM %i AS kac_log WHERE {$where} AND ({$in_sql}) ORDER BY kac_log.created_at {$direction}, kac_log.id {$direction} LIMIT 2000",
+            ...$args
+        ));
+        foreach (is_array($rows) ? $rows : [] as $row) {
+            $key = (string) $row->session_hash !== '' ? 's:' . (string) $row->session_hash : 'e:' . (int) $row->id;
+            if (isset($result[$key])) {
+                $result[$key]['items'][] = $row;
+            }
+        }
+    }
+    // phpcs:enable
+
+    return [
+        'groups' => array_values($result),
+        'total' => $total,
+    ];
+}
+
+/**
+ * Folds consecutive "logged in" entries from the same device and account within five minutes into one
+ * entry with ->kac_repeat (count) and ->kac_first / ->kac_last (UTC times). Works on one page of entries.
+ *
+ * @param list<object> $items
+ *
+ * @return list<object>
+ */
+function kovalenko_admin_change_audit_collapse_logins(array $items): array
+{
+    $result = [];
+    $previous = null;
+    foreach ($items as $item) {
+        $is_login = (string) $item->event === 'user_login' && (string) $item->device_id !== '';
+        if ($is_login && $previous !== null && (string) $previous->event === 'user_login'
+            && (string) $previous->device_id === (string) $item->device_id
+            && (int) $previous->user_id === (int) $item->user_id) {
+            $edge = strtotime((string) ($previous->kac_edge ?? $previous->created_at) . ' UTC');
+            $time = strtotime((string) $item->created_at . ' UTC');
+            if ($edge !== false && $time !== false && abs($edge - $time) <= 5 * MINUTE_IN_SECONDS) {
+                $previous->kac_repeat = (int) ($previous->kac_repeat ?? 1) + 1;
+                $previous->kac_edge = (string) $item->created_at;
+                $times = [(string) $previous->kac_first, (string) $previous->kac_last, (string) $item->created_at];
+                sort($times);
+                $previous->kac_first = $times[0];
+                $previous->kac_last = $times[2];
+                continue;
+            }
+        }
+
+        if ($is_login) {
+            $item->kac_first = (string) $item->created_at;
+            $item->kac_last = (string) $item->created_at;
+        }
+        $result[] = $item;
+        // The "new device" note written right after a login must not break a run of logins.
+        $is_device_note = in_array((string) $item->event, ['device_new', 'device_matched'], true)
+            && $previous !== null && (string) $previous->device_id === (string) $item->device_id;
+        if (! $is_device_note) {
+            $previous = $item;
+        }
+    }
+
+    return $result;
 }
 
 /**
